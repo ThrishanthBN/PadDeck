@@ -2,6 +2,9 @@
 
 Turns a **Novation Launchpad Mini MK3** (also works with a Launchpad X) into a stream deck. All 80 buttons work, including the top row and the right-hand column.
 
+<p align="center"><img src="docs/lights.gif" width="420" alt="A Launchpad Mini MK3 grid cycling through PadDeck's ocean, rainbow, plasma, fire and ripple light shows"></p>
+<p align="center"><sub>Light shows, recorded from the LED colours PadDeck sends to the Launchpad.</sub></p>
+
 ## Download
 
 Get `PadDeck.exe` from the [latest release](https://github.com/ThrishanthBN/PadDeck/releases/latest) and run it. Windows 10 or 11, 64-bit. It's one file with the .NET runtime built in, so there's nothing to install. Windows SmartScreen may warn the first time because the exe isn't signed: click **More info → Run anyway**.
