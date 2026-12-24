@@ -157,6 +157,43 @@ internal static unsafe partial class AppWindows
         return 1;
     }
 
+    /// <summary>
+    /// For the games list in Settings: games Windows' Game Bar has recognised on this PC (still installed), then apps
+    /// with a window open right now. Name is the process name a game is matched by.
+    /// </summary>
+    public static List<(string name, string label, bool known)> GameSuggestions()
+    {
+        var list = new List<(string, string, bool)>();
+        var seen = new HashSet<string>();
+        void Add(string exe, bool known)
+        {
+            var n = ConfigStore.GameName(exe);
+            if (n.Length == 0 || !seen.Add(n)) return;
+            if (!known && (n is "paddeck" or "applicationframehost" or "textinputhost" || exe.StartsWith(Environment.GetFolderPath(Environment.SpecialFolder.Windows), StringComparison.OrdinalIgnoreCase))) return;
+            string label = n;
+            try { var d = System.Diagnostics.FileVersionInfo.GetVersionInfo(exe).FileDescription?.Trim(); if (!string.IsNullOrEmpty(d) && d.Length <= 40) label = d; } catch { }
+            list.Add((n, label, known));
+        }
+        try
+        {
+            using var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"System\GameConfigStore\Children");
+            if (k != null)
+                foreach (var sub in k.GetSubKeyNames())
+                {
+                    using var c = k.OpenSubKey(sub);
+                    if (c?.GetValue("MatchedExeFullPath") is string exe && File.Exists(exe)) Add(exe, true);
+                }
+        }
+        catch (Exception ex) { Log.Write("game list: " + ex.Message); }
+        var cache = new Dictionary<uint, (string? exe, string? aumid)>();
+        foreach (var h in TopLevel())
+        {
+            User32.GetWindowThreadProcessId(h, out var pid);
+            if (Info(pid, cache).exe is { } exe) Add(exe, false);
+        }
+        return list;
+    }
+
     /// <summary>Open editor windows: Edge app windows (no tabs or address bar) titled exactly "PadDeck".</summary>
     public static List<nint> FindEditors()
     {
@@ -246,8 +283,45 @@ internal static unsafe partial class AppWindows
 
     // ------------------------------------------------------------------ actions
 
+    /// <summary>
+    /// Windows only lets an app come to the front if you just used it, and a Launchpad press doesn't count as input.
+    /// An empty mouse event (it moves and clicks nothing) makes the press count, for us and for the app we start next.
+    /// </summary>
+    public static void UnlockForeground()
+    {
+        var i = new User32.INPUT { type = 0 /* INPUT_MOUSE */ };
+        User32.SendInput(1, &i, sizeof(User32.INPUT));
+        AllowSetForegroundWindow(-1 /* ASFW_ANY */);
+    }
+
+    /// <summary>After starting an app: put its window in front as soon as it shows up (also past a splash screen).</summary>
+    public static void BringUpWhenOpen(string? path, string? match)
+    {
+        System.Threading.Tasks.Task.Run(() =>
+        {
+            var seen = new HashSet<nint>();
+            long until = Environment.TickCount64 + 15_000;
+            while (Environment.TickCount64 < until)
+            {
+                System.Threading.Thread.Sleep(120);
+                Thread.Invoke(() =>
+                {
+                    if (Resolve(path, match) is not { } t) return 0;
+                    var st = Find(t, out var wins);
+                    if (st == State.None) return 0;
+                    if (seen.Count == 0) until = Math.Min(until, Environment.TickCount64 + 3000);
+                    // Only windows we haven't dealt with: if you click away afterwards, it stays where you put it.
+                    var fresh = wins.Where(w => seen.Add(w.Hwnd)).ToList();
+                    if (st != State.Front && fresh.Count > 0) Activate(fresh[0].Hwnd);
+                    return 0;
+                }).Wait(3000);
+            }
+        });
+    }
+
     public static void Activate(nint h)
     {
+        UnlockForeground();
         if (IsIconic(h) != 0) ShowWindow(h, 9 /* SW_RESTORE */);
         var fg = User32.GetForegroundWindow();
         uint fgThread = fg == 0 ? 0 : User32.GetWindowThreadProcessId(fg, out _);
@@ -260,6 +334,14 @@ internal static unsafe partial class AppWindows
         }
         finally { if (attached) AttachThreadInput(me, fgThread, 0); }
         if (User32.GetForegroundWindow() != h) SwitchToThisWindow(h, 1);
+        if (User32.GetForegroundWindow() != h)
+        {
+            // Still refused (an app running as administrator is in front, say): at least put it on top where you can see it.
+            const uint flags = 0x0001 | 0x0002 | 0x0010 | 0x0040;             // no size, no move, no activate, show
+            SetWindowPos(h, -1 /* HWND_TOPMOST */, 0, 0, 0, 0, flags);
+            SetWindowPos(h, -2 /* HWND_NOTOPMOST */, 0, 0, 0, 0, flags);
+            Log.Write("Bring to front: Windows refused, raised it instead");
+        }
     }
 
     public static void Minimize(List<Win> wins)
@@ -330,6 +412,8 @@ internal static unsafe partial class AppWindows
     [LibraryImport("user32.dll")] private static partial nint GetAncestor(nint h, uint flags);
     [LibraryImport("user32.dll")] private static partial int ShowWindow(nint h, int cmd);
     [LibraryImport("user32.dll")] private static partial int BringWindowToTop(nint h);
+    [LibraryImport("user32.dll")] private static partial int AllowSetForegroundWindow(int pid);
+    [LibraryImport("user32.dll")] private static partial int SetWindowPos(nint h, nint after, int x, int y, int w, int hgt, uint flags);
     [LibraryImport("user32.dll")] private static partial int AttachThreadInput(uint from, uint to, int attach);
     [LibraryImport("user32.dll")] private static partial void SwitchToThisWindow(nint h, int altTab);
     [LibraryImport("user32.dll", EntryPoint = "PeekMessageW")] private static partial int PeekMessage(User32.MSG* m, nint h, uint min, uint max, uint remove);

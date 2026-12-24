@@ -96,7 +96,14 @@ internal sealed class Engine : IDisposable
         lock (_sync)
         {
             if (expectedRevision is int want && want != _revision) return -1;
+            // Stay on the page you're looking at, even if one before it was removed.
+            var name = CurrentPage.Name;
             _cfg = cfg;
+            if (_page >= cfg.Pages.Count || cfg.Pages[_page].Name != name)
+            {
+                int same = cfg.Pages.FindIndex(p => p.Name == name);
+                if (same >= 0) _page = same;
+            }
             _page = Math.Clamp(_page, 0, cfg.Pages.Count - 1);
             rev = ++_revision;
         }
@@ -104,6 +111,7 @@ internal sealed class Engine : IDisposable
         _lastActivity = _clock.ElapsedMilliseconds;
         ApplyRuntime();
         RefreshAutoMixer(true);
+        RefreshLive(true);
         MarkDirty();
         SendStatus();
         Broadcast?.Invoke($"{{\"type\":\"config\",\"revision\":{rev}}}");
@@ -124,7 +132,8 @@ internal sealed class Engine : IDisposable
 
     public void SetPaused(bool paused) { _paused = paused; MarkDirty(); SendStatus(); }
 
-    public void SetPage(int index)
+    /// <summary><paramref name="manual"/>: you chose it (a page pad or the editor), not automatic pages.</summary>
+    public void SetPage(int index, bool manual = true)
     {
         lock (_sync)
         {
@@ -133,7 +142,9 @@ internal sealed class Engine : IDisposable
             _autoFaders = new();
             _autoMutes.Clear();
         }
+        if (manual) ManualPage();
         RefreshAutoMixer(true);
+        RefreshLive(true);
         MarkDirty();
         SendStatus();
         Poll();
@@ -156,7 +167,7 @@ internal sealed class Engine : IDisposable
 
     string Key(int id, int scope) => scope switch { 1 => $"{_page}:{id}", 2 => $"{_page}:auto{id}", _ => "g:" + IdStr[id] };
 
-    List<FaderDef> PageFaders => CurrentPage.AutoMixer ? _autoFaders : CurrentPage.Faders;
+    List<FaderDef> PageFaders => CurrentPage.AutoMixer ? _autoFaders : CurrentPage.LiveMixer ? _liveFaders : CurrentPage.Faders;
 
     /// <summary>The fader covering a grid pad, and the pad's step along it (1 = 0%, 8 = 100%).</summary>
     FaderDef? FaderAt(int id, out int pos)
@@ -258,6 +269,155 @@ internal sealed class Engine : IDisposable
         _autoFaders = next;
         _autoMutes.Clear();
         return true;
+    }
+
+    // ------------------------------------------------------------------ automatic pages + the Live page's faders
+
+    // What you're doing right now: "desktop", "discord" (Discord in front, or a call on its own) or
+    // "live" (a game, or a call with music). Each has a page (Page.AutoFor).
+    string _want = "desktop";
+    bool _autoHeld;                  // you changed page yourself: automatic switching waits (see AutoPagesManual)
+    string _heldWant = "";
+    long _manualAt;
+    volatile bool _autoPaused;       // "pause" mode: off until resumed
+    bool _autoWasOn;
+    long _lastAutoCheck = -99999;
+    uint _fgPid; string? _fgName; bool _fgChecked, _fgGame; int _gamesRev;
+    uint _gamePid; string? _game; uint _gameColor;
+    long _musicAt = -999_999;
+    volatile bool _inCall;
+    List<FaderDef> _liveFaders = new();
+
+    public bool AutoPaused => _autoPaused;
+
+    /// <summary>Resume automatic pages (after "pause" mode stopped them).</summary>
+    public void ResumeAuto()
+    {
+        _autoPaused = false;
+        _autoHeld = false;
+        _lastAutoCheck = -99999;
+        MarkDirty();
+        SendStatus();
+    }
+
+    void ManualPage()
+    {
+        if (!_cfg.Settings.AutoPages) return;
+        if (_cfg.Settings.AutoPagesManual == "pause") { _autoPaused = true; SendStatus(); return; }
+        // Back on the page that automatic pages would show anyway: nothing to hold, so carry on switching right away.
+        if (_page == PageFor(_want)) { _autoHeld = false; return; }
+        _autoHeld = true;
+        _heldWant = _want;
+        _manualAt = _clock.ElapsedMilliseconds;
+    }
+
+    static string? ProcName(uint pid) =>
+        pid != 0 && Gdi.ProcessPath(pid) is { } p ? Path.GetFileNameWithoutExtension(p).ToLowerInvariant() : null;
+
+    /// <summary>Work out what you're doing, keep the Live faders pointing at the right apps, and switch page if it's time.</summary>
+    void CheckAutoPage()
+    {
+        var s = _cfg.Settings;
+        bool live = CurrentPage.LiveMixer;
+        if (s.AutoPages != _autoWasOn) { _autoWasOn = s.AutoPages; _autoPaused = false; _autoHeld = false; SendStatus(); }
+        if (!s.AutoPages && !live) return;
+        long now = _clock.ElapsedMilliseconds;
+        if (now - _lastAutoCheck < 700) return;
+        _lastAutoCheck = now;
+
+        // The app in front, and the game (stays the game while it runs, even when you alt-tab out of it).
+        User32.GetWindowThreadProcessId(User32.GetForegroundWindow(), out var pid);
+        if (pid != _fgPid) { _fgPid = pid; _fgName = ProcName(pid); _fgChecked = false; }
+        // Checked once per app you switch to (and again when the games list changes).
+        if (!_fgChecked || _gamesRev != _revision) { _fgChecked = true; _fgGame = _fgName != null && IsGame(pid, _fgName); }
+        if (_gamesRev != _revision && _game != null && !IsGame(_gamePid, _game)) { _gamePid = 0; _game = null; }                // unmarked
+        _gamesRev = _revision;
+        if (_fgGame && _fgName != null && pid != _gamePid)
+        {
+            _gamePid = pid; _game = _fgName; _gameColor = 0xF97316;
+            try { if (Gdi.ProcessPath(pid) is { } gp) _gameColor = Gdi.IconColor(gp); } catch { }
+        }
+        else if (_game != null && pid != _gamePid && ProcName(_gamePid) != _game) { _gamePid = 0; _game = null; }              // quit
+
+        // Music counts while it plays, and for a minute after a pause, so pausing a song doesn't flip the page.
+        Player.Tick();
+        if (Player.Playing) _musicAt = now;
+        bool music = Player.HasSession && now - _musicAt < 60_000;
+        // In a call: Discord is using the mic (it keeps it open all through a call, muted or not).
+        _audio.Thread.Post(() => _inCall = _audio.Capturing("discord"));
+
+        _want = _game != null || (_inCall && music) ? "live" : _inCall || _fgName == "discord" ? "discord" : "desktop";
+        RefreshLive();
+
+        if (!s.AutoPages || _autoPaused || _paused) return;
+        if (_autoHeld)
+        {
+            bool release = s.AutoPagesManual == "return"
+                ? now - Math.Max(_manualAt, _lastActivity) > 30_000      // 30 s without touching the pads
+                : _want != _heldWant;                                     // "stay": until what you're doing changes
+            if (!release) return;
+            _autoHeld = false;
+        }
+        // Not while you're working in the editor: its page tabs follow the Launchpad.
+        if (_fgName is "msedge" && (EditorOpen?.Invoke() ?? false) && AppWindows.FindEditors().Contains(User32.GetForegroundWindow())) return;
+
+        int target = PageFor(_want);
+        if (target >= 0 && target != _page) SetPage(target, manual: false);
+    }
+
+    int PageFor(string want)
+    {
+        foreach (var w in want == "live" ? new[] { "live", "discord", "desktop" } : want == "discord" ? new[] { "discord", "desktop" } : new[] { "desktop" })
+        {
+            int i = _cfg.Pages.FindIndex(p => p.AutoFor == w);
+            if (i >= 0) return i;
+        }
+        return -1;
+    }
+
+    // Live page fader rows (1 = bottom).
+    internal const int LiveMusicRow = 4, LiveDiscordRow = 3, LiveGameRow = 2;
+    // A row with nothing to control yet keeps its place: these stand in for the app and match no process.
+    const string NoMusic = "~music", NoGame = "~game";
+    string? _lastMusic; uint _lastMusicColor;
+
+    // Folders games get installed to, and things in them that aren't games.
+    static readonly string[] GameDirs = { @"\steamapps\common\", @"\riot games\", @"\epic games\", @"\xboxgames\", @"\ea games\", @"\ubisoft game launcher\games\", @"\gog galaxy\games\", @"\rockstar games\" };
+    static readonly string[] NotGames = { "wallpaper", "launcher", "riotclient", "riot client", "steamvr", "crash", "anticheat", "easyanticheat", "battleye", "setup", "install", "redist", "overlay", "webhelper" };
+
+    static bool LooksLikeGame(string? path)
+    {
+        if (path == null) return false;
+        path = path.ToLowerInvariant();
+        return GameDirs.Any(d => path.Contains(d)) && !NotGames.Any(n => path.Contains(n));
+    }
+
+    bool IsGame(uint pid, string name) =>
+        _cfg.Settings.Games.Contains(name) || (_cfg.Settings.GamesAuto && LooksLikeGame(Gdi.ProcessPath(pid)));
+
+    /// <summary>The Live page: three rows control Discord, the music app and the game, plus any faders of the page's own.</summary>
+    void RefreshLive(bool force = false)
+    {
+        List<FaderDef> next;
+        lock (_sync)
+        {
+            var p = CurrentPage;
+            if (!p.LiveMixer) { if (_liveFaders.Count > 0) _liveFaders = new(); return; }
+            next = new List<FaderDef>();
+            void Row(int row, string target, string label, uint color) =>
+                next.Add(new FaderDef { Horizontal = true, Row = row, Column = 1, Target = target, Label = label, Color = "#" + color.ToString("x6") });
+            // The music app keeps its row after it stops, so the slider doesn't come and go between songs.
+            if (Player.HasSession && Player.AudioProcess is { Length: > 0 } mp) { _lastMusic = mp; _lastMusicColor = Player.Color; }
+            Row(LiveMusicRow, _lastMusic ?? NoMusic, _lastMusic ?? "Music (nothing played yet)", _lastMusic != null ? _lastMusicColor : 0xA855F7);
+            Row(LiveDiscordRow, "discord", "Discord", 0x5865F2);
+            Row(LiveGameRow, _game ?? NoGame, _game ?? "Game (none running)", _game != null ? _gameColor : 0xF97316);
+            next.AddRange(p.Faders.Where(f => !f.Horizontal || f.Row is not (LiveDiscordRow or LiveMusicRow or LiveGameRow)));
+            bool same = !force && next.Count == _liveFaders.Count && next.Zip(_liveFaders).All(z => z.First.Target == z.Second.Target && z.First.Row == z.Second.Row && z.First.Color == z.Second.Color);
+            if (same) return;
+            _liveFaders = next;
+        }
+        MarkDirty();
+        SendStatus();
     }
 
     // ------------------------------------------------------------------ light show
@@ -367,7 +527,7 @@ internal sealed class Engine : IDisposable
             var fader = FaderAt(id, out int pos);
             if (fader != null)
             {
-                if (down)
+                if (down && fader.Target[0] != '~')
                 {
                     float level = (pos - 1) / 7f;
                     var target = fader.Target;
@@ -401,12 +561,12 @@ internal sealed class Engine : IDisposable
                     default:
                         if (down)
                         {
-                            var hc = HoldCloseAction(b);
+                            var apps = AppGroup(b);
                             var share = ShareAction(b);
-                            if (hc != null)
+                            if (apps.Count > 0)
                             {
-                                BeginHoldClose(id, hc);
-                                Run(b.Actions.Where(x => !ReferenceEquals(x, hc)).ToList(), Phase.Tap);
+                                BeginHoldClose(id, apps);
+                                Run(b.Actions.Where(x => !apps.Any(y => ReferenceEquals(x, y))).ToList(), Phase.Tap);
                             }
                             else if (share != null)
                             {
@@ -427,15 +587,12 @@ internal sealed class Engine : IDisposable
 
     const int HoldCloseMs = 600;
 
-    sealed class HoldCtx { public bool Done, MinimizeOnRelease; public List<AppWindows.Win> Wins = new(); }
+    sealed class HoldCtx { public bool Done, MinimizeOnRelease; public List<(ActionDef A, List<AppWindows.Win> Wins)> Apps = new(); }
     readonly HoldCtx?[] _hold = new HoldCtx?[100];
 
-    static ActionDef? HoldCloseAction(ButtonDef b)
-    {
-        foreach (var a in b.Actions)
-            if (a.Type == "open" && (a.HoldClose ?? true) && WindowMode(a) is "toggle" or "focus") return a;
-        return null;
-    }
+    /// <summary>The pad's app actions. They act as one group: a press brings them all up, the next minimizes them all, a hold closes them all.</summary>
+    static List<ActionDef> AppGroup(ButtonDef b) =>
+        b.Actions.Where(a => a.Type == "open" && WindowMode(a) is "toggle" or "focus").ToList();
 
     /// <summary>
     /// What an app button does when the app is already open. Unset means the default: bring it to the front,
@@ -448,27 +605,46 @@ internal sealed class Engine : IDisposable
     /// Press: act straight away (launch / restore / bring to front). If the app is already in front, minimizing
     /// waits for the release, so a long press closes it instead of minimizing and then closing.
     /// </summary>
-    void BeginHoldClose(int id, ActionDef a)
+    void BeginHoldClose(int id, List<ActionDef> apps)
     {
         var ctx = new HoldCtx();
         _hold[id] = ctx;
         AppWindows.Thread.Post(() =>
         {
-            var t = AppWindows.Resolve(a.Path, a.Match);
-            var st = t == null ? AppWindows.State.None : AppWindows.Find(t, out ctx.Wins);
-            switch (st)
+            var states = new List<AppWindows.State>();
+            foreach (var a in apps)
             {
-                case AppWindows.State.None: Launch(a.Path, a.Args); break;
-                case AppWindows.State.Minimized: AppWindows.Activate(ctx.Wins[0].Hwnd); break;
-                case AppWindows.State.Behind: AppWindows.Activate(ctx.Wins.First(w => !w.Minimized).Hwnd); break;
-                case AppWindows.State.Front: ctx.MinimizeOnRelease = WindowMode(a) == "toggle"; break;
+                var t = AppWindows.Resolve(a.Path, a.Match);
+                var wins = new List<AppWindows.Win>();
+                states.Add(t == null ? AppWindows.State.None : AppWindows.Find(t, out wins));
+                ctx.Apps.Add((a, wins));
+            }
+            // All open and one in front counts as the group being up: the release minimizes them all.
+            // If any isn't running yet, the press opens it and brings the others up instead.
+            if (!states.Contains(AppWindows.State.None) && states.Contains(AppWindows.State.Front)) { ctx.MinimizeOnRelease = true; return; }
+            // Bring them all up, last first, so the pad's first app ends on top.
+            for (int i = apps.Count - 1; i >= 0; i--)
+            {
+                var wins = ctx.Apps[i].Wins;
+                switch (states[i])
+                {
+                    case AppWindows.State.None:
+                        Launch(apps[i].Path, apps[i].Args);
+                        AppWindows.BringUpWhenOpen(apps[i].Path, apps[i].Match);
+                        break;
+                    case AppWindows.State.Minimized: AppWindows.Activate(wins[0].Hwnd); break;
+                    case AppWindows.State.Behind: AppWindows.Activate(wins.First(w => !w.Minimized).Hwnd); break;
+                }
             }
         });
         Task.Delay(HoldCloseMs).ContinueWith(_ => AppWindows.Thread.Post(() =>
         {
             if (ctx.Done) return;
+            var close = ctx.Apps.Where(x => x.A.HoldClose ?? true).SelectMany(x => x.Wins).ToList();
+            if (close.Count == 0) return;   // nothing to close: let the release minimize as usual
             ctx.Done = true;
-            if (ctx.Wins.Count > 0) { AppWindows.Close(ctx.Wins); FlashClosed(id); }
+            AppWindows.Close(close);
+            FlashClosed(id);
         }));
     }
 
@@ -481,7 +657,8 @@ internal sealed class Engine : IDisposable
         {
             if (ctx.Done) return;
             ctx.Done = true;
-            if (ctx.MinimizeOnRelease) AppWindows.Minimize(ctx.Wins);
+            if (ctx.MinimizeOnRelease)
+                AppWindows.Minimize(ctx.Apps.Where(x => WindowMode(x.A) == "toggle").SelectMany(x => x.Wins).ToList());
         });
     }
 
@@ -583,7 +760,10 @@ internal sealed class Engine : IDisposable
             case "open":
                 var wm = WindowMode(a);
                 if (wm is "toggle" or "focus")
-                    AppWindows.Thread.Invoke(() => AppWindows.Smart(a, wm == "toggle", out _)).Wait(3000);
+                {
+                    var opened = AppWindows.Thread.Invoke(() => AppWindows.Smart(a, wm == "toggle", out _));
+                    if (opened.Wait(3000) && opened.Result == AppWindows.State.None) AppWindows.BringUpWhenOpen(a.Path, a.Match);
+                }
                 else Launch(a.Path, a.Args);
                 break;
             case "player":
@@ -632,6 +812,11 @@ internal sealed class Engine : IDisposable
                 {
                     case "next": SetPage(PageIndex + 1); break;
                     case "prev": SetPage(PageIndex - 1); break;
+                    case "auto":
+                        // Automatic pages: back on (and to the page for what you're doing), or paused.
+                        if (_autoPaused || _autoHeld) ResumeAuto();
+                        else { _autoPaused = true; SendStatus(); }
+                        break;
                     default: SetPage(Math.Clamp(a.Page ?? 0, 0, Math.Max(0, count - 1))); break;
                 }
                 break;
@@ -656,6 +841,7 @@ internal sealed class Engine : IDisposable
     {
         if (string.IsNullOrWhiteSpace(path)) return;
         path = Environment.ExpandEnvironmentVariables(path.Trim().Trim('"'));
+        AppWindows.UnlockForeground();                                        // let what we start come to the front
         if (path.StartsWith(@"shell:AppsFolder\", StringComparison.OrdinalIgnoreCase))
         {
             // Start-menu entry (works for Microsoft Store apps too): let Explorer launch it exactly like the Start menu does.
@@ -705,9 +891,12 @@ internal sealed class Engine : IDisposable
                 return double.TryParse(b.FeedbackArg, out var at) && lv >= at / 100.0 - 0.02;
         }
         if (b.Mode == "toggle") return _toggles.TryGetValue(Key(id, scope), out var t) && t;
-        // A "go to page" button lights up while its page is showing.
+        // A "go to page" button lights up while its page is showing; the automatic-pages one while they're on.
         foreach (var a in b.Actions)
+        {
             if (a.Type == "page" && (a.Op ?? "goto") == "goto" && (a.Page ?? 0) == _page) return true;
+            if (a.Type == "page" && a.Op == "auto") return _cfg.Settings.AutoPages && !_autoPaused && !_autoHeld;
+        }
         return false;
     }
 
@@ -745,6 +934,7 @@ internal sealed class Engine : IDisposable
             StartShow();
 
         RefreshAutoMixer();
+        try { CheckAutoPage(); } catch (Exception ex) { Log.Write("auto page: " + ex.Message); }
 
         HashSet<string> mutes, levels;
         bool devices = false, discord = false, player = false;
@@ -956,7 +1146,7 @@ internal sealed class Engine : IDisposable
                         int lit = want <= 0.001f ? 0 : (int)Math.Round(want * 7) + 1;
                         c = pos <= lit ? Scale(fc, 0.4) : Scale(fc, 0.05);
                     }
-                    else if (level < 0) c = Scale(fc, pos == 1 ? 0.14 : 0.05);
+                    else if (level < 0) c = page.LiveMixer ? Scale(fc, pos == 1 ? 0.3 : 0.12) : Scale(fc, pos == 1 ? 0.14 : 0.05);
                     else
                     {
                         int lit = level <= 0.001f ? 0 : (int)Math.Round(level * 7) + 1;
@@ -1015,9 +1205,11 @@ internal sealed class Engine : IDisposable
         P("show", Json.Str(ShowName));
         P("showBrightness", _cfg.Settings.ShowBrightness.ToString());
         List<FaderDef> auto;
-        lock (_sync) auto = CurrentPage.AutoMixer ? _autoFaders : new();
+        lock (_sync) auto = CurrentPage.AutoMixer ? _autoFaders : CurrentPage.LiveMixer ? _liveFaders.Where(f => !CurrentPage.Faders.Contains(f)).ToList() : new();
         P("mixer", "[" + string.Join(",", auto.Select(f =>
             $"{{\"target\":{Json.Str(f.Target)},\"label\":{Json.Str(f.Label)},\"color\":{Json.Str(f.Color)},\"column\":{f.Column},\"row\":{f.Row},\"horizontal\":{(f.Horizontal ? "true" : "false")}}}")) + "]");
+        P("autoPages", _cfg.Settings.AutoPages ? Json.Str(_autoPaused ? "paused" : _autoHeld ? "held" : "on") : "null");
+        P("situation", Json.Str(_want));
         P("page", PageIndex.ToString(), true);
         return sb.Append('}').ToString();
     }

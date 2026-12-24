@@ -26,6 +26,7 @@
     <span class="chip" id="pad-chip" data-state="off"><span class="dot"></span><span id="pad-chip-text">Starting</span></span>
     <span class="chip" id="obs-chip" data-state="off" hidden><span class="dot"></span><span id="obs-chip-text">OBS</span></span>
     <button class="chip show-chip" id="show-chip" type="button" title="Stop the light show" hidden><span class="dot"></span><span id="show-chip-text">Light show</span><span aria-hidden="true">×</span></button>
+    <button class="chip show-chip" id="auto-chip" type="button" hidden><span class="dot"></span><span id="auto-chip-text">Automatic pages paused</span><span aria-hidden="true">↻</span></button>
     <div class="spacer"></div>
     <span class="save-state" id="save-state" role="status" aria-live="polite"></span>
     <button class="btn ghost" id="pause-btn" aria-pressed="false" title="Stop pads from running actions">
@@ -61,6 +62,7 @@
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
       </button>
     </div>
+    <div class="dlg-tabs" id="settings-tabs"></div>
     <div class="dlg-body" id="settings-body"></div>
   </dialog>
 

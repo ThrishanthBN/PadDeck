@@ -109,7 +109,13 @@ function binding(id) {
   if (S.cfg.global[key]) return { b: S.cfg.global[key], scope: 'global' };
   return null;
 }
-const pageFaders = () => (curPage().autoMixer ? S.status.mixer || [] : curPage().faders);
+const pageFaders = () => {
+  const p = curPage();
+  if (p.autoMixer) return S.status.mixer || [];
+  // Live page: the game / Discord / music rows fill themselves in (from PadDeck), plus the page's own faders.
+  if (p.liveMixer) return [...(S.status.mixer || []).map((f) => ({ ...f, live: true })), ...p.faders];
+  return p.faders;
+};
 
 /** The fader covering a pad and the pad's step along it (1 = 0%, 8 = 100%). */
 function faderAt(id) {
@@ -158,6 +164,11 @@ async function saveNow() {
     const res = await api('/api/config', json, S.rev != null ? { 'X-Config-Rev': String(S.rev) } : {});
     if (res && res.revision != null) S.rev = res.revision;
     S.lastSaved = json;
+    // PadDeck adds or puts away the OBS page when OBS is switched on or off: show the result.
+    if (S.cfg.pages.some((p) => p.obs) !== !!S.cfg.settings.obsEnabled && JSON.stringify(S.cfg) === json) {
+      await load();
+      if ($('#settings').open) renderSettings();
+    }
     setSave('Saved');
     setTimeout(() => { if ($('#save-state').textContent === 'Saved') setSave(''); }, 1600);
   } catch (e) {
@@ -322,6 +333,13 @@ function selectPage() {
   renderInspector();
 }
 
+const AUTO_FOR = [
+  ['', 'Never'],
+  ['desktop', 'Nothing below is going on (desktop)'],
+  ['discord', 'Discord is in front, or you’re in a call'],
+  ['live', 'You’re in a game, or in a call with music playing'],
+];
+
 function renderPageInspector(el) {
   const p = curPage();
   el.append(h('div', { class: 'insp-where', text: `Page ${pageIdx() + 1} of ${S.cfg.pages.length}` }));
@@ -345,6 +363,18 @@ function renderPageInspector(el) {
   }
   el.append(mix);
 
+  const autoG = h('div', { class: 'group' }, h('div', { class: 'group-head' }, h('h3', { text: 'Automatic pages' })));
+  autoG.append(field('Switch to this page by itself when', select_(p.autoFor || '', AUTO_FOR, (v) => {
+    // One page per situation: taking it moves it off the page that had it.
+    if (v) S.cfg.pages.forEach((o) => { if (o !== p && o.autoFor === v) delete o.autoFor; });
+    p.autoFor = v || undefined;
+    commit();
+  }), S.cfg.settings.autoPages ? null : 'Automatic pages are off. Turn them on in Settings.'));
+  autoG.append(h('label', { class: 'kv' },
+    h('span', {}, 'Call, music and game faders', h('small', { text: 'Rows 5, 6 and 7 become volume faders for the music app that’s playing, Discord, and the game you’re playing. They fill themselves in, and glow dimly while there’s nothing to control.' })),
+    h('input', { type: 'checkbox', checked: !!p.liveMixer, onchange: (e) => { p.liveMixer = e.target.checked; commit(); } })));
+  el.append(autoG);
+
   el.append(h('div', { class: 'footer-actions' },
     h('button', { class: 'btn danger', type: 'button', onclick: deletePage, disabled: S.cfg.pages.length <= 1 }, icon('trash'), 'Delete this page')));
 }
@@ -365,7 +395,7 @@ function padMenu(e, id) {
   if (bd) items.push(['Copy', () => { S.clip = clone(bd.b); setSave('Copied'); renderInspector(); }]);
   if (S.clip && !fa) items.push(['Paste', () => paste(id)]);
   if (bd) items.push(['Reset to blank', () => resetPad(id)], ['Delete mapping', () => clearPad(id), true]);
-  if (fa && !curPage().autoMixer) items.push(['Remove fader', () => removeFader(fa.f), true]);
+  if (fa && !curPage().autoMixer && !fa.f.live) items.push(['Remove fader', () => removeFader(fa.f), true]);
   if (!items.length) return;
   const m = h('div', { class: 'ctx', role: 'menu' }, items.map(([label, fn, danger]) =>
     h('button', { type: 'button', role: 'menuitem', class: danger ? 'danger' : null, text: label, onclick: () => { closeMenu(); fn(); } })));
@@ -426,6 +456,13 @@ function addPage() {
 function deletePage() {
   if (S.cfg.pages.length <= 1) return;
   const i = pageIdx();
+  if (curPage().obs) {
+    // It belongs to the OBS setting: switch that off, and PadDeck puts the page away.
+    if (!confirm('Put away the OBS page and disconnect from OBS? You can bring it back in Settings → OBS Studio.')) return;
+    S.cfg.settings.obsEnabled = false;
+    commit();
+    return;
+  }
   if (!confirm(`Delete the page "${curPage().name}" and every button on it? You can undo with Ctrl+Z.`)) return;
   S.cfg.pages.splice(i, 1);
   const fix = (list) => list.forEach((a) => {
@@ -874,7 +911,8 @@ function actionBody(a) {
       return out;
     }
     case 'page': {
-      const out = [field('Go to', select_(a.op || 'goto', [['goto', 'A specific page'], ['next', 'Next page'], ['prev', 'Previous page']], (v) => { a.op = v; commit(); }))];
+      const out = [field('Go to', select_(a.op || 'goto', [['goto', 'A specific page'], ['next', 'Next page'], ['prev', 'Previous page'], ['auto', 'Automatic pages: pause / resume']], (v) => { a.op = v; commit(); }),
+        a.op === 'auto' ? 'Lit while automatic pages are switching for you. Pressing it while they’re paused or holding your page switches to the right page now.' : null)];
       if ((a.op || 'goto') === 'goto') out.push(field('Page', select_(String(a.page || 0), S.cfg.pages.map((p, i) => [String(i), `${i + 1}. ${p.name}`]), (v) => { a.page = +v; commit({ rerender: false }); })));
       return out;
     }
@@ -999,6 +1037,7 @@ const PRESETS = [
   { name: 'OBS scene', desc: 'Lights while live', make: () => ({ label: 'Scene', color: '#334155', activeColor: '#e2e8f0', feedback: 'obs.scene', feedbackArg: '', actions: [{ type: 'obs', op: 'scene', target: '' }] }) },
   { name: 'Sound clip', desc: 'Soundboard button', make: () => ({ label: 'Sound', color: '#ec4899', actions: [{ type: 'sound', op: 'play', value: 100 }] }) },
   { name: 'Switch page', desc: 'More buttons on other pages', make: () => ({ label: 'Page', color: '#1e293b', activeColor: '#e2e8f0', actions: [{ type: 'page', op: 'goto', page: 0 }] }) },
+  { name: 'Automatic pages', desc: 'Pause / resume. Lit while on', make: () => ({ label: 'Auto pages', color: '#1e293b', activeColor: '#22c55e', actions: [{ type: 'page', op: 'auto' }] }) },
   { name: 'Switch speakers', desc: 'Next output device', make: () => ({ label: 'Output', color: '#14b8a6', actions: [{ type: 'audiodevice', target: 'output', op: 'next' }] }) },
   { name: 'Switch mic', desc: 'Next input device', make: () => ({ label: 'Input', color: '#f59e0b', actions: [{ type: 'audiodevice', target: 'input', op: 'next' }] }) },
   { name: 'Light show', desc: 'Start / next effect', make: () => ({ label: 'Light show', color: '#7c3aed', effect: 'pulse', actions: [{ type: 'lightshow', op: 'next' }] }) },
@@ -1128,8 +1167,19 @@ function renderInspector() {
 }
 
 function renderFader(el, f) {
-  const auto = curPage().autoMixer;
+  const auto = curPage().autoMixer || !!f.live;
   const where_ = f.horizontal ? `Row ${9 - f.row}` : `Column ${f.column}`;
+  if (f.live) {
+    const what = { 4: 'the music app that’s playing', 3: 'Discord', 2: 'the game you’re playing' }[f.row] || f.target;
+    el.append(h('div', { class: 'insp-where', text: `Live faders · ${where_}` }));
+    el.append(h('h2', { class: 'insp-title', text: f.label || f.target }));
+    el.append(h('div', { class: 'group' },
+      h('p', { class: 'group-note', text: 'The left pad sets 0% and the right pad sets 100%. Lit pads show the current level, and turn red while muted.' }),
+      h('p', { class: 'note', text: `This row always controls ${what}, so it changes by itself. Games are spotted by where they’re installed, or marked in Settings → Automatic pages.` }),
+      h('div', { class: 'footer-actions', style: 'border-top:0;padding-top:12px' },
+        h('button', { class: 'btn', type: 'button', onclick: selectPage }, icon('edit'), 'Page settings'))));
+    return;
+  }
   el.append(h('div', { class: 'insp-where', text: auto ? `Auto mixer · ${where_}` : `${where_} · volume fader` }));
   el.append(h('h2', { class: 'insp-title', text: auto ? f.label || f.target : `${where_} volume fader` }));
   const dir = f.horizontal ? 'The left pad sets 0% and the right pad sets 100%.' : 'The bottom pad sets 0% and the top pad sets 100%.';
@@ -1287,7 +1337,10 @@ function movePad(from, to, copy) {
 
 // ------------------------------------------------------------------ settings dialog
 
+const SETTINGS_TABS = [['general', 'General'], ['pages', 'Pages'], ['lights', 'Light show'], ['obs', 'OBS Studio']];
+
 function openSettings() {
+  S.gameSuggest = null;          // look again: a game may have been installed or started since
   renderSettings();
   const d = $('#settings');
   if (!d.open) d.showModal();
@@ -1296,6 +1349,15 @@ function openSettings() {
 function renderSettings() {
   const s = S.cfg.settings;
   const body = $('#settings-body');
+  const tab = S.settingsTab || 'general';
+  const tabs = $('#settings-tabs');
+  tabs.textContent = '';
+  tabs.append(seg(tab, SETTINGS_TABS, (v) => {
+    S.settingsTab = v;
+    renderSettings();
+    body.scrollTop = 0;
+    tabs.querySelector('[aria-pressed="true"]').focus();
+  }, 'Settings sections'));
   body.textContent = '';
 
   const dev = h('div', { class: 'group' }, h('div', { class: 'group-head' }, h('h3', { text: 'Launchpad' })));
@@ -1310,20 +1372,22 @@ function renderSettings() {
   dev.append(h('div', {},
     h('button', { class: 'btn', type: 'button', onclick: () => api('/api/rescan', {}).catch(() => {}) }, icon('refresh'), 'Reconnect')));
   if (S.status.ports && S.status.ports.length) dev.append(h('p', { class: 'path', text: S.status.ports.join(' · ') }));
-  body.append(dev);
+  if (tab === 'general') body.append(dev);
 
   const obs = h('div', { class: 'group' }, h('div', { class: 'group-head' }, h('h3', { text: 'OBS Studio' })));
+  obs.append(h('label', { class: 'kv' }, h('span', {}, 'Use OBS Studio', h('small', { text: s.obsEnabled ? S.status.obsStatus || 'Connecting…' : 'Adds an OBS page with recording, streaming, replay and scene pads, and connects to OBS. Turning it off puts the page away; your changes to it are kept.' })),
+    h('input', { type: 'checkbox', checked: s.obsEnabled, onchange: (e) => { s.obsEnabled = e.target.checked; commit({ rerender: false }); renderSettings(); } })));
+  if (s.obsEnabled) {
   obs.append(h('p', { class: 'group-note', text: 'In OBS, open Tools, then WebSocket Server Settings, and turn the server on. Copy the password from Show Connect Info.' }));
-  obs.append(h('label', { class: 'kv' }, h('span', {}, 'Connect to OBS', h('small', { text: S.cfg.settings.obsEnabled ? (S.status.obsStatus || '') : 'Off' })),
-    h('input', { type: 'checkbox', checked: s.obsEnabled, onchange: (e) => { s.obsEnabled = e.target.checked; commit({ rerender: false }); setTimeout(renderSettings, 400); } })));
   obs.append(field('Address', text(s.obsUrl, (v) => { s.obsUrl = v; }, { class: 'mono', placeholder: 'ws://127.0.0.1:4455' })));
   const pw = h('input', { type: 'password', value: s.obsPassword || '', autocomplete: 'off', 'aria-label': 'OBS WebSocket password' });
   pw.addEventListener('change', () => { s.obsPassword = pw.value || undefined; commit({ rerender: false }); });
   obs.append(field('Password', pw));
-  body.append(obs);
+  }
+  if (tab === 'obs') body.append(obs);
 
   const show = h('div', { class: 'group' }, h('div', { class: 'group-head' }, h('h3', { text: 'Light show' })));
-  show.append(h('p', { class: 'group-note', text: 'Start it from the bottom-right pad. The two pads above it make the show brighter or dimmer.' }));
+  show.append(h('p', { class: 'group-note', text: 'Lights that play over the pads while you’re not using them.' }));
   show.append(h('label', { class: 'kv' }, h('span', {}, 'Start by itself when the pads are idle', h('small', { text: 'Off by default. It never starts while this editor is open.' })),
     h('input', { type: 'checkbox', checked: !!s.idleAuto, onchange: (e) => { s.idleAuto = e.target.checked; if (s.idleAuto && !s.idleSeconds) s.idleSeconds = 120; commit({ rerender: false }); renderSettings(); } })));
   if (s.idleAuto) {
@@ -1343,7 +1407,9 @@ function renderSettings() {
     h('button', { class: 'btn ghost', type: 'button', onclick: () => api('/api/lightshow', { op: 'next' }).catch(() => {}) }, 'Next effect'),
     h('button', { class: 'btn ghost', type: 'button', onclick: () => api('/api/lightshow', { op: 'stop' }).catch(() => {}) }, 'Stop')));
   show.append(h('p', { class: 'note', text: 'Any pad stops the show. The “Light show” preset puts a start / next-effect button on a pad.' }));
-  body.append(show);
+  if (tab === 'lights') body.append(show);
+
+  if (tab === 'pages') body.append(autoPagesSettings(s));
 
   const sys = h('div', { class: 'group' }, h('div', { class: 'group-head' }, h('h3', { text: 'Windows' })));
   sys.append(h('label', { class: 'kv' }, h('span', {}, 'Start with Windows', h('small', { text: 'Runs quietly in the tray. Closing this window doesn’t stop your pads.' })),
@@ -1352,7 +1418,96 @@ function renderSettings() {
     } })));
   sys.append(field('Key tap length (ms)', num(s.tapMs, (v) => { s.tapMs = v ?? 20; }, { min: 1, max: 500 }), 'How long a shortcut is held. Raise it if a game misses quick taps.'));
   sys.append(h('p', { class: 'path', text: 'Config file: ' + S.configPath }));
-  body.append(sys);
+  if (tab === 'general') body.append(sys);
+}
+
+function autoPagesSettings(s) {
+  const g = h('div', { class: 'group' }, h('div', { class: 'group-head' }, h('h3', { text: 'Automatic pages' })));
+  const pageFor = (w) => { const p = S.cfg.pages.find((x) => x.autoFor === w); return p ? `“${p.name}”` : 'no page yet'; };
+  g.append(h('label', { class: 'kv' },
+    h('span', {}, 'Switch pages by themselves', h('small', { text: 'The Launchpad shows the page for what you’re doing.' })),
+    h('input', { type: 'checkbox', checked: !!s.autoPages, onchange: (e) => { s.autoPages = e.target.checked; commit({ rerender: false }); renderSettings(); } })));
+  g.append(h('ul', { class: 'auto-rules' },
+    h('li', {}, h('b', { text: 'Gaming, or in a call with music playing: ' }), pageFor('live')),
+    h('li', {}, h('b', { text: 'Discord in front, or in a call: ' }), pageFor('discord')),
+    h('li', {}, h('b', { text: 'Anything else: ' }), pageFor('desktop'))));
+  g.append(h('p', { class: 'note', text: 'Change which page is which in each page’s Page settings. Music still counts for a minute after you pause it, so pausing a song doesn’t flip the page. Pages never switch while you’re working in this window.' }));
+  if (!s.autoPages) return g;
+
+  g.append(field('When you change page yourself', select_(s.autoPagesManual || 'stay', [
+    ['stay', 'Keep my page until what I’m doing changes'],
+    ['return', 'Keep my page, then switch back after 30 s without a press'],
+    ['pause', 'Stop switching until I resume'],
+  ], (v) => { s.autoPagesManual = v; commit({ rerender: false }); renderSettings(); }),
+  (s.autoPagesManual === 'pause' ? '' : 'Going back to the page for what you’re doing resumes switching at once. ') + 'To resume, click “Automatic pages paused” at the top of this window, or put the “Automatic pages” preset on a pad.'));
+
+  // Games: the processes that count as a game.
+  s.games = s.games || [];
+  const games = h('div', { class: 'group' }, h('div', { class: 'group-head' }, h('h3', { text: 'Games' })));
+  games.append(h('p', { class: 'group-note', text: 'While one of these is running, the Launchpad goes to the Live page and its game fader controls it.' }));
+  games.append(h('label', { class: 'kv' },
+    h('span', {}, 'Spot games by themselves', h('small', { text: 'Anything installed through Steam, Riot, Epic, Xbox, EA, Ubisoft, GOG or Rockstar. Add others below.' })),
+    h('input', { type: 'checkbox', checked: s.gamesAuto !== false, onchange: (e) => { s.gamesAuto = e.target.checked; commit({ rerender: false }); } })));
+  const list = h('div', { class: 'game-list' });
+  if (!s.games.length) list.append(h('p', { class: 'note', text: 'None added by hand. Pick from the suggestions, or type a game’s .exe name.' }));
+  s.games.forEach((name) => list.append(h('span', { class: 'game-tag' }, gameLabel(name),
+    h('button', { type: 'button', class: 'x', title: `Remove ${gameLabel(name)}`, 'aria-label': `Remove ${gameLabel(name)}`, text: '×',
+      onclick: () => { s.games = s.games.filter((x) => x !== name); commit({ rerender: false }); renderSettings(); } }))));
+  games.append(list);
+
+  const add = (raw) => {
+    const n = gameName(raw);
+    if (!n || s.games.includes(n)) return;
+    s.games.push(n);
+    commit({ rerender: false });
+    renderSettings();
+  };
+  const input = h('input', { type: 'text', placeholder: 'e.g. VALORANT-Win64-Shipping.exe', 'aria-label': 'Game .exe name' });
+  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); add(input.value); } });
+  games.append(h('div', { class: 'field-row', style: 'justify-content:flex-start' }, input,
+    h('button', { class: 'btn', type: 'button', onclick: () => add(input.value) }, icon('plus'), 'Add')));
+
+  const sug = h('div', { class: 'game-suggest' });
+  games.append(sug);
+  const fill = () => {
+    sug.textContent = '';
+    const left = (S.gameSuggest || []).filter((x) => !s.games.includes(x.name));
+    const known = left.filter((x) => x.known), running = left.filter((x) => !x.known);
+    if (!S.gameSuggest) sug.append(h('p', { class: 'note', text: 'Looking for games…' }));
+    if (known.length) {
+      sug.append(h('p', { class: 'note', text: 'Games Windows has recognised on this PC:' }));
+      sug.append(h('div', { class: 'game-list' }, known.map((x) => h('button', { class: 'btn small', type: 'button', onclick: () => add(x.name) }, icon('plus'), x.label))));
+    }
+    if (running.length) {
+      sug.append(h('p', { class: 'note', text: 'Running now (for a game Windows doesn’t know):' }));
+      sug.append(h('div', { class: 'game-list' }, running.map((x) => h('button', { class: 'btn small ghost', type: 'button', onclick: () => add(x.name) }, icon('plus'), x.label))));
+    }
+  };
+  fill();
+  // Once per opening of Settings: then redraw so the games above get their proper names too.
+  if (!S.gameSuggest) api('/api/games').then((r) => { S.gameSuggest = r; r.forEach((x) => { S.gameLabels[x.name] = x.label; }); renderSettings(); }).catch(() => { S.gameSuggest = []; fill(); });
+
+  return h('div', {}, g, games);
+}
+
+S.gameLabels = S.gameLabels || {};
+const gameName = (raw) => {
+  let n = String(raw || '').trim().replace(/^"|"$/g, '');
+  n = n.split(/[\\/]/).pop();
+  if (n.toLowerCase().endsWith('.exe')) n = n.slice(0, -4);
+  return n.toLowerCase();
+};
+const gameLabel = (name) => S.gameLabels[name] || name;
+
+function renderAutoChip() {
+  const chip = $('#auto-chip');
+  const a = S.status.autoPages;
+  chip.hidden = !(a === 'paused' || a === 'held');
+  if (a === 'paused') { $('#auto-chip-text').textContent = 'Automatic pages paused'; chip.title = 'Resume automatic pages'; }
+  else if (a === 'held') {
+    $('#auto-chip-text').textContent = 'Holding your page';
+    chip.title = (S.cfg && S.cfg.settings.autoPagesManual === 'return' ? 'Automatic pages switch back after 30 seconds without a press.' : 'Automatic pages switch again when what you’re doing changes.') + ' Click to switch now.';
+  }
 }
 
 // ------------------------------------------------------------------ status + live events
@@ -1369,6 +1524,7 @@ function renderStatus() {
   const showChip = $('#show-chip');
   showChip.hidden = !st.show;
   if (st.show) $('#show-chip-text').textContent = 'Light show: ' + ((EFFECT_NAMES.find((e) => e[0] === st.show) || [])[1] || st.show);
+  renderAutoChip();
   const pause = $('#pause-btn');
   pause.setAttribute('aria-pressed', String(!!st.paused));
   pause.lastElementChild.textContent = st.paused ? 'Paused' : 'Pause';
@@ -1456,6 +1612,7 @@ $('#settings-close').addEventListener('click', () => $('#settings').close());
 $('#settings').addEventListener('close', () => render());
 $('#pause-btn').addEventListener('click', () => api('/api/pause', { paused: !S.status.paused }).catch(() => {}));
 $('#show-chip').addEventListener('click', () => api('/api/lightshow', { op: 'stop' }).catch(() => {}));
+$('#auto-chip').addEventListener('click', () => api('/api/autopage', {}).catch(() => {}));
 
 $('#picker-close').addEventListener('click', () => $('#picker').close());
 

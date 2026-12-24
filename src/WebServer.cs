@@ -302,6 +302,21 @@ internal sealed class WebServer : IDisposable
                 await Json(s, $"{{\"state\":\"{wst}\",\"count\":{wcount},\"process\":{PadDeck.Json.Str(wname)}}}");
                 return;
 
+            case ("POST", "/api/autopage"):
+                _engine.ResumeAuto();
+                await Json(s, "{\"ok\":true}");
+                return;
+
+            case ("GET", "/api/log"):
+                await Json(s, PadDeck.Json.Str(Log.Tail()));
+                return;
+
+            case ("GET", "/api/games"):
+                var games = await AppWindows.Thread.Invoke(AppWindows.GameSuggestions);
+                await Json(s, "[" + string.Join(",", games.Select(g =>
+                    $"{{\"name\":{PadDeck.Json.Str(g.name)},\"label\":{PadDeck.Json.Str(g.label)},\"known\":{(g.known ? "true" : "false")}}}")) + "]");
+                return;
+
             case ("GET", "/api/windows"):
                 var desc = await AppWindows.Thread.Invoke(AppWindows.Describe);
                 await Json(s, PadDeck.Json.Str(desc));

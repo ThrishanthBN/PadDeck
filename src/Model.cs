@@ -14,6 +14,8 @@ public sealed class Config
     public List<Page> Pages { get; set; } = new();
     /// <summary>Bindings shared by every page (a page's own binding wins).</summary>
     public Dictionary<string, ButtonDef> Global { get; set; } = new();
+    /// <summary>The OBS page, put away while OBS is off in Settings.</summary>
+    public Page? ObsPage { get; set; }
 }
 
 public sealed class Settings
@@ -30,6 +32,11 @@ public sealed class Settings
     public int ShowBrightness { get; set; } = 100;      // light show brightness, 10..100
     public string IdleEffect { get; set; } = "cycle";   // cycle | one of Engine.Effects
     public bool WakePressOnly { get; set; } = true;     // first press during a light show only wakes the pads
+    // Automatic pages: show the page for what you're doing (see Page.AutoFor).
+    public bool AutoPages { get; set; } = false;
+    public string AutoPagesManual { get; set; } = "stay";  // after you change page yourself: stay | return | pause
+    public List<string> Games { get; set; } = new();      // process names (no .exe) that count as games
+    public bool GamesAuto { get; set; } = true;           // also spot games by where they're installed (Steam, Riot, Epic...)
 }
 
 public sealed class Page
@@ -41,6 +48,12 @@ public sealed class Page
     public bool AutoMixer { get; set; }
     public bool AutoHorizontal { get; set; }
     public bool AutoSystem { get; set; } = false;       // also include master + mic in the auto mixer (apps only by default)
+    /// <summary>The OBS page: shown only while OBS is on in Settings.</summary>
+    public bool Obs { get; set; }
+    /// <summary>Automatic pages: desktop | discord | live, or null. See Engine.CheckAutoPage.</summary>
+    public string? AutoFor { get; set; }
+    /// <summary>Rows 4, 3, 2 (5th-7th from the top) are volume faders for the music that's playing, Discord and the game.</summary>
+    public bool LiveMixer { get; set; }
 }
 
 /// <summary>A grid column (vertical) or row (horizontal) turned into an 8-step volume fader.</summary>
@@ -170,11 +183,24 @@ internal static class ConfigStore
         c.Settings.IdleEffect ??= "cycle";
         if (c.Settings.IdleEffect == "honeycomb") c.Settings.IdleEffect = "ocean";     // briefly had that name
         c.Settings.ShowBrightness = Math.Clamp(c.Settings.ShowBrightness, 10, 100);
+        c.Settings.Games = (c.Settings.Games ?? new()).Select(GameName).Where(g => g.Length > 0).Distinct().ToList();
+        if (c.Settings.AutoPagesManual is not ("stay" or "return" or "pause")) c.Settings.AutoPagesManual = "stay";
         Migrate(c);
+        SyncObsPage(c);
         return c;
     }
 
-    const int CurrentVersion = 8;
+    /// <summary>"C:\Games\Valorant.exe" or "VALORANT.exe" → "valorant", the way processes are matched.</summary>
+    public static string GameName(string? s)
+    {
+        s = (s ?? "").Trim().Trim('"');
+        if (s.Length == 0) return "";
+        s = Path.GetFileName(s);
+        if (s.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) s = s[..^4];
+        return s.ToLowerInvariant();
+    }
+
+    const int CurrentVersion = 10;
 
     /// <summary>Bring older configs up to date without touching anything the user customised.</summary>
     static void Migrate(Config c)
@@ -280,7 +306,50 @@ internal static class ConfigStore
                 if (main.Buttons.TryGetValue(id, out var b) && b.Label == label && b.Actions.All(a => a.Type == "media")) main.Buttons.Remove(id);
             foreach (var (id, b) in MusicPads()) main.Buttons.TryAdd(id, b);
         }
+        if (c.Version < 9)
+        {
+            // v9: automatic pages. Main is the desktop page, Discord the Discord page, and a new Live page
+            // (call controls, music controls, game / call / music faders) is for gaming or a call with music.
+            if (!c.Pages.Any(p => p.AutoFor == "desktop"))
+            {
+                var main = c.Pages.FirstOrDefault(p => p.Name.Equals("Main", StringComparison.OrdinalIgnoreCase)) ?? c.Pages[0];
+                main.AutoFor ??= "desktop";
+            }
+            if (!c.Pages.Any(p => p.AutoFor == "discord") &&
+                c.Pages.FirstOrDefault(p => p.Name.Equals("Discord", StringComparison.OrdinalIgnoreCase)) is { AutoFor: null } discord)
+                discord.AutoFor = "discord";
+            if (!c.Pages.Any(p => p.LiveMixer || p.AutoFor == "live"))
+            {
+                c.Pages.Add(LivePage());
+                bool Free(string id) => !c.Global.ContainsKey(id) && !c.Pages.Any(p => p.Buttons.ContainsKey(id));
+                var slot = new[] { "49", "39", "29" }.FirstOrDefault(Free);
+                if (slot != null) c.Global[slot] = PageButton("Live", c.Pages.Count - 1, "#f97316");
+            }
+        }
+        if (c.Version < 10)
+        {
+            // v10: the OBS page comes and goes with the OBS setting.
+            if (c.Pages.FirstOrDefault(p => p.Name.Equals("OBS", StringComparison.OrdinalIgnoreCase)) is { } obs) obs.Obs = true;
+        }
         c.Version = CurrentVersion;
+    }
+
+    /// <summary>
+    /// For gaming, or a call with music. Top three rows: music on the left (same spots as Main), Discord on the right.
+    /// with a free column between them and a free row under them. Then three volume faders that fill themselves in
+    /// (music, Discord, game), and a bottom row for your apps with sound output at its right end.
+    /// </summary>
+    public static Page LivePage()
+    {
+        var p = new Page { Name = "Live", AutoFor = "live", LiveMixer = true };
+        var m = MusicPads();
+        foreach (var id in new[] { "81", "82", "83", "84", "71", "72", "73", "74", "63", "64" }) p.Buttons[id] = m[id];
+        var d = DiscordPage().Buttons;
+        // Mic, camera, share / deafen, voice chat, hang up / join, Discord; round buttons above: overlay, decline, mute Discord's sound
+        foreach (var (to, from) in new[] { ("86", "81"), ("87", "82"), ("88", "83"), ("76", "86"), ("77", "84"), ("78", "88"),
+                                           ("66", "72"), ("68", "71"), ("96", "85"), ("97", "87"), ("98", "21") }) p.Buttons[to] = d[from];
+        p.Buttons["18"] = B("Output", "#14b8a6", new ActionDef { Type = "audiodevice", Target = "output", Op = "next" });
+        return p;
     }
 
     static ButtonDef PageButton(string name, int index, string active) => new()
@@ -295,7 +364,7 @@ internal static class ConfigStore
     /// </summary>
     public static Page DiscordPage()
     {
-        var p = new Page { Name = "Discord" };
+        var p = new Page { Name = "Discord", AutoFor = "discord" };
         ButtonDef D(string label, string color, string op, string? feedback = null, string? active = null) => new()
         {
             Label = label, Color = color, ActiveColor = active, Feedback = feedback,
@@ -372,6 +441,59 @@ internal static class ConfigStore
         return d;
     }
 
+    /// <summary>The stock OBS page, added when OBS is turned on in Settings.</summary>
+    static Page ObsPage()
+    {
+        var obs = new Page { Name = "OBS", Obs = true };
+        obs.Buttons["81"] = new ButtonDef { Label = "Record", Color = "#7f1d1d", ActiveColor = "#ef4444", Effect = "static", Feedback = "obs.record", Actions = { A("obs", "record_toggle") } };
+        obs.Buttons["82"] = new ButtonDef { Label = "Stream", Color = "#1e3a8a", ActiveColor = "#3b82f6", Feedback = "obs.stream", Actions = { A("obs", "stream_toggle") } };
+        obs.Buttons["83"] = new ButtonDef { Label = "Replay", Color = "#3f3f46", ActiveColor = "#eab308", Feedback = "obs.replay", Actions = { A("obs", "replay_toggle") } };
+        obs.Buttons["84"] = B("Save clip", "#eab308", A("obs", "replay_save"));
+        obs.Buttons["85"] = new ButtonDef { Label = "Virtual cam", Color = "#3f3f46", ActiveColor = "#22c55e", Feedback = "obs.virtualcam", Actions = { A("obs", "virtualcam_toggle") } };
+        for (int i = 0; i < 4; i++)
+        {
+            var scene = "Scene " + (i + 1);
+            obs.Buttons[(71 + i).ToString()] = new ButtonDef
+            {
+                Label = scene, Color = "#334155", ActiveColor = "#f8fafc", Feedback = "obs.scene", FeedbackArg = scene,
+                Actions = { A("obs", "scene", scene) }
+            };
+        }
+        return obs;
+    }
+
+    /// <summary>
+    /// The OBS page exists exactly while OBS is on in Settings. Turning it off puts the page away, with any changes
+    /// made to it, and turning it on brings it back.
+    /// </summary>
+    static void SyncObsPage(Config c)
+    {
+        int i = c.Pages.FindIndex(p => p.Obs);
+        if (c.Settings.ObsEnabled && i < 0)
+        {
+            var page = c.ObsPage ?? ObsPage();
+            page.Obs = true;
+            c.ObsPage = null;
+            c.Pages.Add(page);
+            bool Free(string id) => !c.Global.ContainsKey(id) && !c.Pages.Any(p => p.Buttons.ContainsKey(id));
+            var slot = new[] { "89", "79", "69", "59", "49", "39", "29", "19" }.FirstOrDefault(Free);
+            if (slot != null) c.Global[slot] = PageButton(page.Name, c.Pages.Count - 1, "#e2e8f0");
+        }
+        else if (!c.Settings.ObsEnabled && i >= 0 && c.Pages.Count > 1)
+        {
+            c.ObsPage = c.Pages[i];
+            c.Pages.RemoveAt(i);
+            static bool GoesTo(ActionDef a) => a.Type == "page" && (a.Op ?? "goto") == "goto";
+            foreach (var id in c.Global.Where(g => g.Value.Actions.Count == 1 && GoesTo(g.Value.Actions[0]) && (g.Value.Actions[0].Page ?? 0) == i).Select(g => g.Key).ToList())
+                c.Global.Remove(id);
+            // Page links count from the left: everything after the removed page moves down one.
+            foreach (var b in c.Global.Values.Concat(c.Pages.SelectMany(p => p.Buttons.Values)))
+                foreach (var a in b.Actions.Concat(b.OffActions).Where(GoesTo))
+                    if ((a.Page ?? 0) == i) a.Page = 0;
+                    else if ((a.Page ?? 0) > i) a.Page--;
+        }
+    }
+
     static ButtonDef LightShowButton() => new()
     {
         Label = "Light show", Color = "#7c3aed", Effect = "pulse",
@@ -394,7 +516,7 @@ internal static class ConfigStore
     /// right column switches pages on every page.</summary>
     public static Config Defaults()
     {
-        var main = new Page { Name = "Main" };
+        var main = new Page { Name = "Main", AutoFor = "desktop" };
         foreach (var (id, b) in MusicPads()) main.Buttons[id] = b;
         main.Buttons["85"] = new ButtonDef
         {
@@ -413,28 +535,12 @@ internal static class ConfigStore
         main.Buttons["77"] = B("Browser", "#f59e0b", new ActionDef { Type = "open", Path = "https://" });
         main.Buttons["78"] = B("Task Mgr", "#f59e0b", A("hotkey", keys: "Ctrl+Shift+Esc"));
 
-        var obs = new Page { Name = "OBS" };
-        obs.Buttons["81"] = new ButtonDef { Label = "Record", Color = "#7f1d1d", ActiveColor = "#ef4444", Effect = "static", Feedback = "obs.record", Actions = { A("obs", "record_toggle") } };
-        obs.Buttons["82"] = new ButtonDef { Label = "Stream", Color = "#1e3a8a", ActiveColor = "#3b82f6", Feedback = "obs.stream", Actions = { A("obs", "stream_toggle") } };
-        obs.Buttons["83"] = new ButtonDef { Label = "Replay", Color = "#3f3f46", ActiveColor = "#eab308", Feedback = "obs.replay", Actions = { A("obs", "replay_toggle") } };
-        obs.Buttons["84"] = B("Save clip", "#eab308", A("obs", "replay_save"));
-        obs.Buttons["85"] = new ButtonDef { Label = "Virtual cam", Color = "#3f3f46", ActiveColor = "#22c55e", Feedback = "obs.virtualcam", Actions = { A("obs", "virtualcam_toggle") } };
-        for (int i = 0; i < 4; i++)
-        {
-            var scene = "Scene " + (i + 1);
-            obs.Buttons[(71 + i).ToString()] = new ButtonDef
-            {
-                Label = scene, Color = "#334155", ActiveColor = "#f8fafc", Feedback = "obs.scene", FeedbackArg = scene,
-                Actions = { A("obs", "scene", scene) }
-            };
-        }
-
         var mixer = new Page { Name = "Mixer", AutoMixer = true };
 
         // The light show is started from Settings (or a pad you add from the presets).
-        var cfg = new Config { Version = CurrentVersion, Pages = { main, obs, mixer, DiscordPage() } };
-        string[] pageColors = { "#e2e8f0", "#e2e8f0", "#e2e8f0", "#5865f2" };
-        for (int i = 0; i < 4; i++)
+        var cfg = new Config { Version = CurrentVersion, Pages = { main, mixer, DiscordPage(), LivePage() } };
+        string[] pageColors = { "#e2e8f0", "#e2e8f0", "#5865f2", "#f97316" };
+        for (int i = 0; i < cfg.Pages.Count; i++)
         {
             cfg.Global[(89 - i * 10).ToString()] = new ButtonDef
             {
@@ -449,6 +555,21 @@ internal static class ConfigStore
 internal static class Log
 {
     static readonly object Gate = new();
+
+    /// <summary>The last part of the log, for finding out what happened.</summary>
+    public static string Tail(int chars = 24_000)
+    {
+        try
+        {
+            lock (Gate)
+            {
+                var t = File.ReadAllText(Path.Combine(ConfigStore.Dir, "paddeck.log"));
+                return t.Length > chars ? t[^chars..] : t;
+            }
+        }
+        catch { return ""; }
+    }
+
     public static void Write(string msg)
     {
         try

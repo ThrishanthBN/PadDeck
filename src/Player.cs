@@ -22,6 +22,8 @@ internal static unsafe partial class Player
     public static Action? Changed;
 
     static nint _mgr;
+    static long _lastPlayPress = -99999;
+    static string? _lastPlayed;                           // the app that was playing last: a pause keeps it on the pads
     static int _busy;
     static long _lastRefresh = -99999;
     static readonly System.Diagnostics.Stopwatch Clock = System.Diagnostics.Stopwatch.StartNew();
@@ -47,7 +49,11 @@ internal static unsafe partial class Player
             switch (op)
             {
                 case "playpause":
-                    if (s != 0) Fire(s, 20);
+                    // One press, one change: a second press this soon is a bounce, and would undo the first.
+                    if (Clock.ElapsedMilliseconds - _lastPlayPress < 350) break;
+                    _lastPlayPress = Clock.ElapsedMilliseconds;
+                    // Say which one we mean (not "toggle"), from what the app is doing right now.
+                    if (s != 0) { bool on = Status(s) == 4; Log.Write($"Music: {(on ? "pause" : "play")} {Aumid}"); Fire(s, on ? 11 : 10); }
                     else Keys("mediaplaypause");                              // no app has a session yet: let Windows decide
                     break;
                 case "next":
@@ -161,7 +167,8 @@ internal static unsafe partial class Player
         CanShuffle = canShuffle; CanRepeat = canRepeat; CanSeek = canSeek;
 
         // Shuffle / repeat the app doesn't share with Windows: read them off its own buttons (every 3 s, or right after a press).
-        bool readOwn = aumid != null && (!canShuffle || !canRepeat) && (aumid != Aumid || _forceOwn || Clock.ElapsedMilliseconds - _lastOwn > 3000);
+        // Only in the music apps we know: never poke around in a browser that's playing a video.
+        bool readOwn = aumid != null && HasOwnButtons(aumid) && (!canShuffle || !canRepeat) && (aumid != Aumid || _forceOwn || Clock.ElapsedMilliseconds - _lastOwn > 3000);
         if (!readOwn) { shuffle = canShuffle ? shuffle : Shuffle; repeat = canRepeat ? repeat : Repeat; }
         if (readOwn && PlayerWindow(aumid!) is var hwnd && hwnd != 0)
         {
@@ -186,6 +193,7 @@ internal static unsafe partial class Player
 
         bool changed = playing != Playing || shuffle != Shuffle || repeat != Repeat || has != HasSession || aumid != Aumid;
         Playing = playing; Shuffle = shuffle; Repeat = repeat; HasSession = has; Aumid = aumid;
+        if (playing) _lastPlayed = aumid;
         if (changed) Changed?.Invoke();
     }
 
@@ -261,9 +269,13 @@ internal static unsafe partial class Player
         return t.Wait(2000) ? t.Result : (null, -1);
     }
 
+    static bool HasOwnButtons(string aumid) =>
+        aumid.Contains("AppleMusic", StringComparison.OrdinalIgnoreCase) || aumid.Contains("Spotify", StringComparison.OrdinalIgnoreCase);
+
     static void PressOwn(string[] keys, string what)
     {
         var aumid = Aumid;
+        if (aumid != null && !HasOwnButtons(aumid)) return;
         var hwnd = aumid == null ? 0 : PlayerWindow(aumid);
         if (hwnd == 0) { Log.Write($"Music {what}: the player's window isn't open"); return; }
         var t = DiscordCtl.Thread.Invoke(() => DiscordCtl.ClickNamed(hwnd, keys));
@@ -354,12 +366,49 @@ internal static unsafe partial class Player
 
     // ------------------------------------------------------------------ WinRT plumbing
 
+    /// <summary>
+    /// The app the music pads act on: the one that's playing. Windows' own "current" one can be a paused app while
+    /// another is playing, which made the pads show paused and act on the wrong app. With nothing playing: the app
+    /// that played last, else Windows' choice.
+    /// </summary>
     static nint Session()
     {
         var m = Manager();
         if (m == 0) return 0;
-        nint s = 0;
-        return ((delegate* unmanaged[Stdcall]<nint, nint*, int>)Vt(m)[6])(m, &s) == 0 ? s : 0;     // GetCurrentSession
+        nint cur = 0;
+        if (((delegate* unmanaged[Stdcall]<nint, nint*, int>)Vt(m)[6])(m, &cur) != 0) cur = 0;     // GetCurrentSession
+        if (cur != 0 && Status(cur) == 4) return cur;
+        nint list = 0, last = 0;
+        if (((delegate* unmanaged[Stdcall]<nint, nint*, int>)Vt(m)[7])(m, &list) != 0 || list == 0) return cur;   // GetSessions
+        try
+        {
+            uint n = 0;
+            ((delegate* unmanaged[Stdcall]<nint, uint*, int>)Vt(list)[7])(list, &n);                              // Size
+            for (uint i = 0; i < n; i++)
+            {
+                nint s = 0;
+                if (((delegate* unmanaged[Stdcall]<nint, uint, nint*, int>)Vt(list)[6])(list, i, &s) != 0 || s == 0) continue;   // GetAt
+                if (Status(s) == 4) { Release(cur); Release(last); return s; }
+                nint h = 0;
+                if (last == 0 && _lastPlayed != null && ((delegate* unmanaged[Stdcall]<nint, nint*, int>)Vt(s)[6])(s, &h) == 0 && TakeHString(h) == _lastPlayed) last = s;
+                else Release(s);
+            }
+        }
+        finally { Release(list); }
+        if (last == 0) return cur;
+        Release(cur);
+        return last;
+    }
+
+    /// <summary>What the app is doing right now: 4 = playing, 5 = paused.</summary>
+    static int Status(nint s)
+    {
+        nint info = 0;
+        if (((delegate* unmanaged[Stdcall]<nint, nint*, int>)Vt(s)[9])(s, &info) != 0 || info == 0) return 0;     // GetPlaybackInfo
+        int st = 0;
+        ((delegate* unmanaged[Stdcall]<nint, int*, int>)Vt(info)[7])(info, &st);
+        Release(info);
+        return st;
     }
 
     static nint Manager()

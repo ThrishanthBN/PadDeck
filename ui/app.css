@@ -358,12 +358,14 @@ dialog {
   color: var(--text);
   box-shadow: 0 40px 80px -20px rgb(0 0 0 / 0.7);
 }
+.dlg-tabs { padding: var(--s4) var(--s5) var(--s2); }
+#settings-body { min-height: min(460px, calc(100vh - 220px)); }
 dialog::backdrop { background: rgb(3 5 8 / 0.7); }
 dialog[open] { animation: dlg 160ms var(--ease); }
 @keyframes dlg { from { opacity: 0; transform: translateY(6px) scale(0.99); } }
 .dlg-head { display: flex; align-items: center; justify-content: space-between; padding: var(--s4) var(--s5); border-bottom: 1px solid var(--border); }
 .dlg-head h2 { margin: 0; font-size: 16px; }
-.dlg-body { padding: var(--s2) var(--s5) var(--s5); overflow-y: auto; max-height: calc(100vh - 160px); }
+.dlg-body { padding: var(--s2) var(--s5) var(--s5); overflow-y: auto; max-height: calc(100vh - 190px); }
 .dlg-body .group:first-of-type { padding-top: var(--s4); }
 input[type="range"] { width: 100%; accent-color: var(--primary); }
 .kv { display: grid; grid-template-columns: 1fr auto; gap: var(--s3); align-items: center; margin-bottom: var(--s3); }
@@ -386,3 +388,20 @@ details.more > summary::before { content: '›'; display: inline-block; width: 1
 details.more[open] > summary::before { transform: rotate(90deg); }
 details.more > summary:hover { color: var(--text); }
 details.more > .field { margin-top: 8px; }
+
+/* ---------------------------------------------------------------- automatic pages */
+.auto-rules { list-style: none; padding: 0; margin: 0 0 var(--s2); display: grid; gap: var(--s1); font-size: 13px; color: var(--muted); }
+.auto-rules b { color: var(--text); font-weight: 600; }
+.game-list { display: flex; flex-wrap: wrap; gap: var(--s2); margin: var(--s2) 0 var(--s3); }
+.game-tag {
+  display: inline-flex; align-items: center; gap: var(--s1);
+  height: 28px; padding: 0 var(--s1) 0 var(--s3);
+  border-radius: 999px; background: var(--surface-2); border: 1px solid var(--border); font-size: 13px;
+}
+.game-tag .x {
+  width: 22px; height: 22px; border-radius: 50%; border: 0; background: transparent;
+  color: var(--muted); cursor: pointer; font-size: 15px; line-height: 1;
+}
+.game-tag .x:hover { background: var(--border); color: var(--text); }
+.game-suggest .note { margin-top: var(--s2); }
+#settings .note + .field { margin-top: var(--s4); }

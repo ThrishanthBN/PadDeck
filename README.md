@@ -86,6 +86,20 @@ These pads press Discord's own buttons through Windows UI Automation (the access
 
 **Pages:** unlimited pages. Each button can belong to one page or to every page. By default the right column switches pages.
 
+**Automatic pages:** turn on in Settings → Automatic pages and the Launchpad shows the page for what you're doing:
+
+| What you're doing | Page |
+|---|---|
+| Playing a game, or in a Discord call with music playing | Live |
+| Discord in front, or in a Discord call | Discord |
+| Anything else | Main |
+
+Games installed through Steam, Riot, Epic, Xbox, EA, Ubisoft, GOG or Rockstar are spotted by themselves; mark any others in Settings (it suggests the games Windows' Game Bar has recognised on your PC, plus whatever is running). A call is detected by Discord using your mic, so it works with Discord in the tray. Music still counts for a minute after you pause, so pausing a song doesn't flip the page. Pages never switch while you're working in the editor. Each page's Page settings say which situation it's for. When you change page yourself, PadDeck can keep your page until what you're doing changes, switch back after 30 s without a press (going back to the page for what you're doing resumes it at once), or stop switching until you resume (the "Automatic pages" preset, or the chip at the top of the editor).
+
+**Live page:** the top three rows have music on the left (same spots as Main) and Discord on the right, with the less used Discord controls on the round buttons above. Under them are three volume faders that fill themselves in: the music app that's playing, Discord, and the game you're playing. The bottom row is for your own apps, with sound output at its right end.
+
+**One pad, several apps:** a pad with more than one app opens the ones that aren't running and brings the rest up. Once they're all open, the next press minimizes them all, and a hold closes them all.
+
 ## Why it's fast
 
 - MIDI input comes in through a native Windows callback and is handed straight to a dedicated high-priority thread that fires the action. There's no polling and no event loop in between, so the delay is down to USB and Windows itself.
@@ -95,7 +109,7 @@ These pads press Discord's own buttons through Windows UI Automation (the access
 
 ## OBS setup
 
-In OBS: **Tools → WebSocket Server Settings → Enable WebSocket server**. Click **Show Connect Info**, copy the password, then in PadDeck open **Settings → OBS Studio**, turn on *Connect to OBS* and paste it.
+In OBS: **Tools → WebSocket Server Settings → Enable WebSocket server**. Click **Show Connect Info**, copy the password, then in PadDeck open **Settings → OBS Studio**, turn on *Use OBS Studio* and paste it. That also adds an OBS page with recording, streaming, replay and scene pads. Turning it off puts the page away and keeps your changes to it.
 
 ## Files
 

@@ -74,26 +74,33 @@ internal static unsafe partial class DiscordCtl
         Scan();
         if (_seen == 0 && Windows().Count > 0) WakeUp();
         if (Uia() == 0 && op is not ("mute" or "deafen")) return;
+        bool done = false;
         switch (op)
         {
             case "mute":
                 if (!Click("mute", "unmute")) Keys("ctrl+shift+m");        // Discord's own shortcut, works in the background
+                done = true;
                 break;
             case "deafen":
                 if (!Click("deafen", "undeafen")) Keys("ctrl+shift+d");
+                done = true;
                 break;
             case "camera":
                 bool wasOn = Camera;
-                if (Click("turn on camera", "turn off camera") && !wasOn)
+                var rawBefore = _rCam;
+                done = Click("turn on camera", "turn off camera");
+                if (done && !wasOn)
                 {
                     // Discord may show a camera preview to confirm first: bring it up so you can see it.
+                    // (Only judged on a reading that moved: a frozen one says nothing.)
                     System.Threading.Thread.Sleep(500);
                     Scan();
-                    if (!Camera) Front();
+                    if (!_rCam) { Front(); done = false; Scan(); }
+                    else if (_rCam != rawBefore) done = false;            // Discord already shows it
                 }
                 break;
             case "screen":
-                if (Sharing) Click("stop streaming", "stop sharing");
+                if (Sharing) done = Click("stop streaming", "stop sharing");
                 else ShareScreen(target);
                 break;
             case "picker":
@@ -102,7 +109,7 @@ internal static unsafe partial class DiscordCtl
                 else OpenPicker();
                 break;
             case "disconnect":
-                Click("disconnect", "leave call");
+                done = Click("disconnect", "leave call");
                 break;
             case "decline":
                 Click("decline", "ignore");
@@ -111,6 +118,7 @@ internal static unsafe partial class DiscordCtl
                 ToggleChat();
                 break;
         }
+        if (done) { Pressed(op); Set(_rMute, _rDeaf, _rCam, _rShare, _rCall); }   // light changes now, not on the next read
         System.Threading.Thread.Sleep(300);
         Scan();
     }
@@ -125,17 +133,39 @@ internal static unsafe partial class DiscordCtl
     /// <summary>Bring Discord up. Anything that changes what Discord shows needs this: it doesn't redraw while hidden or minimized.</summary>
     static void Front()
     {
+        bool running = Windows().Count > 0;
         var a = new ActionDef { Type = "open", Path = AppPath, Window = "focus" };
         var st = AppWindows.Thread.Invoke(() => AppWindows.Smart(a, false, out _));
-        if (st.Wait(3000) && st.Result == AppWindows.State.None) System.Threading.Thread.Sleep(700);   // was in the tray
-        System.Threading.Thread.Sleep(300);                                                         // let it redraw
+        bool fromTray = st.Wait(3000) && st.Result == AppWindows.State.None;
+        // Wait for the window to actually show (much longer if Discord had to start), then let it redraw.
+        long until = Clock.ElapsedMilliseconds + (!running ? 20000 : fromTray ? 4000 : 1000);
+        while (Clock.ElapsedMilliseconds < until)
+        {
+            var m = MainWindow();
+            if (m != 0 && IsWindowVisible(m) != 0 && IsIconic(m) == 0) break;
+            System.Threading.Thread.Sleep(50);
+        }
+        System.Threading.Thread.Sleep(fromTray ? 250 : 150);
     }
 
     static bool OpenPicker()
     {
         Front();
         Scan();
-        return Click("share your screen", "share screen");
+        if (Click("share your screen")) return true;
+        // Some views don't show the button: go to the call itself (Discord's own shortcut) and look again.
+        Keys("ctrl+shift+alt+v");
+        System.Threading.Thread.Sleep(600);
+        Scan();
+        if (Click("share your screen")) return true;
+        nint root = Root(MainWindow());
+        if (root != 0)
+        {
+            Log.Write((InCall ? "Discord: in a call, but no share button. " : "Discord: you're not in a call, so there's nothing to share to. ") +
+                      "Buttons: " + string.Join(" | ", ButtonNames(root).Where(n => n.Length < 40).Distinct().Take(80)));
+            Release(root);
+        }
+        return false;
     }
 
     /// <summary>
@@ -155,10 +185,15 @@ internal static unsafe partial class DiscordCtl
         if (root == 0) return;
         try
         {
-            nint tab = WaitFor(() => FindIn(root, screen ? "Entire Screen" : "Applications", TabItem), 3000);
-            if (tab == 0) { Log.Write("Discord: the screen picker didn't open"); return; }
-            Select(tab);
-            Release(tab);
+            nint tab = WaitFor(() => { var t = FindIn(root, screen ? "Entire Screen" : "Applications", TabItem); return t != 0 ? t : FindIn(root, screen ? "screen" : "app", TabItem, 3 /* substring */); }, 3000);
+            if (tab == 0)
+            {
+                // A picker without tabs may still offer the screen straight away; otherwise say what's there.
+                nint now = FindIn(root, target, Button);
+                Release(now);
+                if (now == 0) { Log.Write("Discord: the screen picker didn't open, or looks different. It offers: " + PickerChoices(root)); return; }
+            }
+            else { Select(tab); Release(tab); }
 
             // Look only inside the picker, so an app name can't match a channel with the same name.
             nint dlg = FindType(root, WindowType);
@@ -176,7 +211,7 @@ internal static unsafe partial class DiscordCtl
             while (Clock.ElapsedMilliseconds < until)
             {
                 System.Threading.Thread.Sleep(200);
-                nint stillOpen = FindIn(root, "Entire Screen", TabItem);
+                nint stillOpen = FindIn(root, "screen", TabItem, 3);
                 if (stillOpen == 0)
                 {
                     stillOpen = FindIn(root, "Go Live", Button);
@@ -254,21 +289,33 @@ internal static unsafe partial class DiscordCtl
             }
             else
             {
-                if (!OpenServer(root, server!)) { Log.Write($"Discord join: no server called \"{server}\". You have: {string.Join(", ", ServerNames(root))}"); return; }
+                // Fresh from the tray, Discord fills in its server list a moment after the window shows: keep looking.
+                if (WaitFor(() => OpenServer(root, server!) ? 1 : 0, 5000) == 0) { Log.Write($"Discord join: no server called \"{server}\". You have: {string.Join(", ", ServerNames(root))}"); return; }
                 nint ch = WaitFor(() => VoiceChannel(root, channel!), 3000);
                 if (ch == 0) { Log.Write($"Discord join: no voice channel \"{channel}\" in {server}. It has: {string.Join(", ", VoiceChannels(root))}"); return; }
+                nint was = FindIn(root, "Disconnect", Button);
+                bool inCallBefore = was != 0;
+                Release(was);
                 joined = Invoke(ch);
                 Release(ch);
                 // Newer Discord may open the channel's page instead of joining: press its Join Voice button.
-                System.Threading.Thread.Sleep(600);
-                nint join = FindIn(root, "Join Voice", Button);
-                if (join != 0) { Invoke(join); Release(join); }
+                // Done as soon as either that button or the call's Disconnect button shows up (if we weren't in a call already).
+                nint next = WaitFor(() =>
+                {
+                    var j = FindIn(root, "Join Voice", Button);
+                    return j != 0 || inCallBefore ? j : FindIn(root, "Disconnect", Button);
+                }, inCallBefore ? 600 : 1500);
+                if (next != 0)
+                {
+                    if ((Name(next) ?? "").Equals("Join Voice", StringComparison.OrdinalIgnoreCase)) Invoke(next);
+                    Release(next);
+                }
             }
         }
         finally { Release(root); }
         if (!joined) return;
         Log.Write($"Discord: joined {(linkUri ?? server + " / " + channel)}");
-        System.Threading.Thread.Sleep(500);
+        System.Threading.Thread.Sleep(150);
         Scan();
         PutBack(before);
     }
@@ -567,8 +614,8 @@ internal static unsafe partial class DiscordCtl
         System.Threading.Thread.Sleep(400);
         Scan();
         if (_seen > 0) return;
-        var main = Windows().FirstOrDefault(h => IsWindowVisible(h) == 0);
-        if (main == 0) return;
+        var main = MainWindow();
+        if (main == 0 || IsWindowVisible(main) != 0) return;
         ShowWindow(main, 4 /* SW_SHOWNOACTIVATE */);
         System.Threading.Thread.Sleep(900);
         Scan();
@@ -594,7 +641,7 @@ internal static unsafe partial class DiscordCtl
         {
             var name = Name(b.El);
             if (name == null) return false;                            // the button has gone: look again
-            b.Name = name.Trim().ToLowerInvariant();
+            b.Name = Plain(name);
             switch (b.Name)
             {
                 case "mute": muted |= Toggled(b.El); break;
@@ -610,8 +657,49 @@ internal static unsafe partial class DiscordCtl
         return true;
     }
 
+    // Discord doesn't redraw while it's in the tray, minimized or covered, so what we read freezes at what it showed last.
+    // A pad press that changes a state while it's like that is remembered here and shown instead of the frozen reading,
+    // until the reading moves (Discord caught up, or something else changed it).
+    sealed class Hold { public bool Value, Read; }
+    static Hold? _hMute, _hDeaf, _hCam, _hShare, _hCall;
+    static bool _rMute, _rDeaf, _rCam, _rShare, _rCall;          // last raw readings
+    static bool _muteBeforeDeaf;
+
+    static void Expect(ref Hold? h, bool value, bool read) => h = new Hold { Value = value, Read = read };
+
+    static bool Apply(ref Hold? h, bool read)
+    {
+        if (h == null) return read;
+        if (read != h.Read) { h = null; return read; }
+        return h.Value;
+    }
+
+    /// <summary>After a pad press went through: what it changed, held until Discord's own reading catches up.</summary>
+    static void Pressed(string? op)
+    {
+        switch (op)
+        {
+            case "mute": Expect(ref _hMute, !Muted, _rMute); break;
+            case "deafen":
+                bool deaf = !Deafened;
+                if (deaf) _muteBeforeDeaf = Muted;
+                Expect(ref _hDeaf, deaf, _rDeaf);
+                Expect(ref _hMute, deaf || _muteBeforeDeaf, _rMute);    // deafening mutes you too
+                break;
+            case "camera": Expect(ref _hCam, !Camera, _rCam); break;
+            case "screen" when Sharing: Expect(ref _hShare, false, _rShare); break;
+            case "disconnect":
+                Expect(ref _hCall, false, _rCall); Expect(ref _hCam, false, _rCam); Expect(ref _hShare, false, _rShare);
+                break;
+        }
+    }
+
     static void Set(bool muted, bool deaf, bool cam, bool share, bool call)
     {
+        _rMute = muted; _rDeaf = deaf; _rCam = cam; _rShare = share; _rCall = call;
+        if (Windows().Count == 0) _hMute = _hDeaf = _hCam = _hShare = _hCall = null;   // Discord quit
+        muted = Apply(ref _hMute, muted); deaf = Apply(ref _hDeaf, deaf); cam = Apply(ref _hCam, cam);
+        share = Apply(ref _hShare, share); call = Apply(ref _hCall, call);
         bool changed = muted != Muted || deaf != Deafened || cam != Camera || share != Sharing || call != InCall;
         Muted = muted; Deafened = deaf; Camera = cam; Sharing = share; InCall = call;
         if (changed) Changed?.Invoke();
@@ -631,7 +719,7 @@ internal static unsafe partial class DiscordCtl
             {
                 nint el = 0;
                 if (((delegate* unmanaged[Stdcall]<nint, int, nint*, int>)Vt(arr)[4])(arr, i, &el) != 0 || el == 0) continue;
-                var name = Name(el)?.Trim().ToLowerInvariant();
+                var name = Name(el) is { } raw ? Plain(raw) : null;
                 if (name != null && Wanted.Contains(name)) _btns.Add(new Btn { Name = name, El = el });
                 else Release(el);
             }
@@ -650,6 +738,15 @@ internal static unsafe partial class DiscordCtl
         if (bstr == 0) return "";
         try { return Marshal.PtrToStringBSTR(bstr); }
         finally { SysFreeString(bstr); }
+    }
+
+    /// <summary>Lower case, and Discord's variants of the share buttons as one name each ("Share a Screen, Window, or App").</summary>
+    static string Plain(string name)
+    {
+        var n = name.Trim().ToLowerInvariant();
+        if (n.StartsWith("share your screen") || n.StartsWith("share screen") || n.StartsWith("share a screen")) return "share your screen";
+        if (n.StartsWith("stop streaming") || n.StartsWith("stop sharing") && !n.Contains("activity")) return "stop streaming";
+        return n;
     }
 
     static bool Toggled(nint el)
@@ -751,8 +848,17 @@ internal static unsafe partial class DiscordCtl
 
     static nint MainWindow()
     {
-        foreach (var h in Windows()) return h;
-        return 0;
+        // Discord also keeps windows that aren't the app: a hidden "Discord Popout", the overlay, pop-out calls.
+        // The app's own title is "<where you are> - Discord", or just "Discord".
+        char* t = stackalloc char[256];
+        nint other = 0;
+        foreach (var h in Windows())
+        {
+            var title = new ReadOnlySpan<char>(t, GetWindowText(h, t, 256));
+            if (title.EndsWith("- Discord") || title.SequenceEqual("Discord")) return h;
+            if (other == 0 && !title.StartsWith("Discord Popout") && !title.Contains("Overlay", StringComparison.OrdinalIgnoreCase)) other = h;
+        }
+        return other;
     }
 
     static nint Root(nint hwnd)
@@ -915,6 +1021,7 @@ internal static unsafe partial class DiscordCtl
     static readonly Guid IID_SelectionItemPattern = new("A8EFA66A-0FDA-421A-9194-38021F3578EA");
     static readonly Guid IID_RangeValuePattern = new("59213F4F-7346-49E5-B120-80555987A148");
 
+    [LibraryImport("user32.dll", EntryPoint = "GetWindowTextW")] private static partial int GetWindowText(nint h, char* buf, int max);
     [LibraryImport("user32.dll")] private static partial int EnumWindows(delegate* unmanaged<nint, nint, int> cb, nint l);
     [LibraryImport("user32.dll")] private static partial int IsWindowVisible(nint h);
     [LibraryImport("user32.dll")] private static partial int ShowWindow(nint h, int cmd);

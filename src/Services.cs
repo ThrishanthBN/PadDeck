@@ -265,20 +265,20 @@ internal sealed class Audio : IDisposable
             finally { Rel(v); }
         });
 
-    // Session managers are cached per output device: activating them on every poll churns native memory.
-    readonly Dictionary<string, nint> _mgrs = new();
-    List<nint> _mgrList = new();
-    long _mgrsAt;
-    bool _mgrsLoaded;
+    // Session managers are cached per device: activating them on every poll churns native memory.
+    sealed class MgrCache { public readonly Dictionary<string, nint> Map = new(); public List<nint> List = new(); public long At; public bool Loaded; }
+    readonly MgrCache _render = new(), _capture = new();
 
-    List<nint> Managers()
+    List<nint> Managers(int flow = eRender)
     {
+        var c = flow == eCapture ? _capture : _render;
+        var map = c.Map;
         long now = Environment.TickCount64;
-        if (_mgrsLoaded && now - _mgrsAt < 5000) return _mgrList;
-        _mgrsLoaded = true;
-        _mgrsAt = now;
+        if (c.Loaded && now - c.At < 5000) return c.List;
+        c.Loaded = true;
+        c.At = now;
         var seen = new HashSet<string>();
-        if (En.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, out var col) == 0 && col != null)
+        if (En.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE, out var col) == 0 && col != null)
         {
             try
             {
@@ -291,27 +291,36 @@ internal sealed class Audio : IDisposable
                         var id = DeviceId(dev);
                         if (id == null) continue;
                         seen.Add(id);
-                        if (!_mgrs.ContainsKey(id) && dev.Activate(IID_IAudioSessionManager2, Ole32.CLSCTX_ALL, 0, out var pm) == 0 && pm != 0)
-                            _mgrs[id] = pm;                                   // keeps the reference Activate gave us
+                        if (!map.ContainsKey(id) && dev.Activate(IID_IAudioSessionManager2, Ole32.CLSCTX_ALL, 0, out var pm) == 0 && pm != 0)
+                            map[id] = pm;                                   // keeps the reference Activate gave us
                     }
                     finally { Com.Release(dev); }
                 }
             }
             finally { Com.Release(col); }
         }
-        foreach (var gone in _mgrs.Keys.Where(k => !seen.Contains(k)).ToList())
+        foreach (var gone in map.Keys.Where(k => !seen.Contains(k)).ToList())
         {
-            Rel(_mgrs[gone]);
-            _mgrs.Remove(gone);
+            Rel(map[gone]);
+            map.Remove(gone);
         }
-        _mgrList = _mgrs.Values.ToList();
-        return _mgrList;
+        c.List = map.Values.ToList();
+        return c.List;
+    }
+
+    /// <summary>Is this app recording from a microphone right now? (Discord is, all through a voice call, even muted.)</summary>
+    public bool Capturing(string app)
+    {
+        var t = Norm(app);
+        bool yes = false;
+        Walk((ctl, pid, name) => { if (!yes && name == t && SessionState(ctl) == 1) yes = true; }, eCapture);
+        return yes;
     }
 
     /// <summary>Every audio session: IAudioSessionManager2 → session enumerator → IAudioSessionControl2, all raw.</summary>
-    unsafe void Walk(Action<nint, uint, string> visit)
+    unsafe void Walk(Action<nint, uint, string> visit, int flow = eRender)
     {
-        foreach (var mgr in Managers())
+        foreach (var mgr in Managers(flow))
         {
             nint en = 0;
             if (((delegate* unmanaged[Stdcall]<nint, nint*, int>)(*(nint**)mgr)[5])(mgr, &en) != 0 || en == 0) continue;   // GetSessionEnumerator
